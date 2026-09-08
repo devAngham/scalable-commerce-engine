@@ -46,6 +46,9 @@ model User {
   orders     Order[]
   cartItems  CartItem[]
   reviews    Review[]
+  /// Refunds this user initiated as an admin. See onDelete on
+  /// Refund.initiatedBy: the audit trail outlives the account.
+  initiatedRefunds Refund[]
   createdAt  DateTime    @default(now())
   updatedAt  DateTime    @updatedAt
 }
@@ -101,6 +104,7 @@ model Order {
   paymentAttempts Int @default(0)
   paymentIntentId String?
   payments   Payment[]
+  refunds    Refund[]
   createdAt  DateTime     @default(now())
   updatedAt  DateTime     @updatedAt
   @@index([userId])
@@ -122,6 +126,21 @@ model Payment {
   // migration.sql when the migration is created.
   currency              String        @db.VarChar(3)
   status                PaymentStatus @default(REQUIRES_PAYMENT_METHOD)
+  // Running total of refunds outstanding against this payment, in the same
+  // minor units as amountCents. DERIVED: maintained solely by the
+  // refund_sync_payment_refunded_cents trigger in the migration. Application
+  // code must never write it.
+  //
+  // It exists because "total refunded cannot exceed the payment amount" is an
+  // aggregate over Refund rows, and a CHECK cannot aggregate. Materialising
+  // the sum here turns that aggregate into a per-row CHECK the database can
+  // enforce, and the UPDATE of this column is also what serialises concurrent
+  // refunds against the same payment.
+  //
+  // CHECK ("refundedCents" >= 0 AND "refundedCents" <= "amountCents") is not
+  // expressible in schema.prisma — added by hand in the migration.
+  refundedCents         Int           @default(0)
+  refunds               Refund[]
   providerFeeCents      Int?
   // Mirrors Stripe's last_payment_error. Stripe has no FAILED status: a
   // declined attempt reverts the PaymentIntent to REQUIRES_PAYMENT_METHOD,
@@ -132,6 +151,97 @@ model Payment {
   createdAt             DateTime      @default(now())
   updatedAt             DateTime      @updatedAt
   @@index([orderId])
+  @@index([status, createdAt])
+}
+
+/// Mirrors Stripe Refund status values verbatim, including the single-l
+/// spelling of CANCELED (same rule as PaymentStatus). Do not "correct" it.
+///
+/// Which of these count against the payment total is NOT cosmetic: PENDING,
+/// REQUIRES_ACTION and SUCCEEDED all reserve funds, because money in flight
+/// is money you cannot refund twice. FAILED and CANCELED release the
+/// reservation. That predicate lives in refund_counts_against_payment() in
+/// the migration — change one and you must change the other.
+enum RefundStatus {
+  PENDING
+  REQUIRES_ACTION
+  SUCCEEDED
+  FAILED
+  CANCELED
+}
+
+/// Mirrors Stripe Refund reason verbatim. Stripe rejects any other value, so
+/// this is a closed set we do not control. NULL is a legitimate Stripe state
+/// (a refund created without a reason), not a missing-data bug.
+enum RefundReason {
+  DUPLICATE
+  FRAUDULENT
+  REQUESTED_BY_CUSTOMER
+  EXPIRED_UNCAPTURED_CHARGE
+}
+
+model Refund {
+  id                String        @id @default(uuid())
+
+  // ── Identity facts: immutable once written, enforced by the
+  // refund_identity_facts_immutable trigger in the migration. The counter
+  // trigger below depends on paymentId and amountCents never changing; if
+  // you ever unlock them, that trigger's delta arithmetic breaks.
+
+  // Both links are stored deliberately. payment is the authoritative one —
+  // it is what the amount is checked against. order is denormalised so refund
+  // history for an order is a single-index lookup rather than a join through
+  // Payment. The denormalisation is only safe because the counter trigger
+  // rejects any Refund whose orderId disagrees with its Payment's orderId;
+  // that cross-row equality is not expressible as a CHECK.
+  payment           Payment       @relation(fields: [paymentId], references: [id], onDelete: Restrict)
+  paymentId         String
+  order             Order         @relation(fields: [orderId], references: [id], onDelete: Restrict)
+  orderId           String
+
+  // The idempotency boundary, and the reason this model exists: today the
+  // only record that a refund happened is in Stripe. UNIQUE means a replayed
+  // webhook or a retried admin action cannot double-count against the
+  // payment total — enforced by the database, not by a service-layer
+  // read-then-write that concurrency can defeat (cf. SCE-002).
+  stripeRefundId    String        @unique
+
+  // Minor units, matching Payment.amountCents — see ADR-001. Partial refunds
+  // are representable as a row whose amountCents is less than the payment's;
+  // no partial-refund logic is implemented yet, only the storage for it.
+  //
+  // CHECK ("amountCents" > 0) is not expressible in schema.prisma — added by
+  // hand in the migration.
+  amountCents       Int
+
+  // Denormalised from Payment for the same reason orderId is, and guarded the
+  // same way: the counter trigger rejects a currency that disagrees with the
+  // payment's. Without that guard, summing amountCents across rows would be
+  // summing unlike units.
+  //
+  // CHECK (currency ~ '^[A-Z]{3}$') is not expressible here — added by hand.
+  currency          String        @db.VarChar(3)
+
+  status            RefundStatus  @default(PENDING)
+  reason            RefundReason?
+
+  // NULL means "no admin initiated this": refunds also originate from the
+  // Stripe dashboard and from dispute automation, and arrive here by webhook.
+  // That is a real state, distinct from unknown.
+  //
+  // onDelete: Restrict, not the SetNull that Prisma defaults to for an
+  // optional relation. Silently nulling this on account deletion would
+  // rewrite a financial audit record to look exactly like a Stripe-originated
+  // refund. A user who has moved money must be deactivated, not deleted.
+  initiatedBy       User?         @relation(fields: [initiatedByUserId], references: [id], onDelete: Restrict)
+  initiatedByUserId String?
+
+  createdAt         DateTime      @default(now())
+  updatedAt         DateTime      @updatedAt
+
+  @@index([paymentId])
+  @@index([orderId])
+  @@index([initiatedByUserId])
   @@index([status, createdAt])
 }
 
