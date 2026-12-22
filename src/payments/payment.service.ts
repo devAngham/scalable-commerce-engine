@@ -50,7 +50,10 @@ export class PaymentService {
       enabled: true,
       allow_redirects: 'never',   // يمنع طرق الدفع اللي تحتاج redirect
         },
-    });
+    },
+      // Retrying the same order returns the same intent instead of a second payable one
+      { idempotencyKey: `payment-${id}` }
+    );
     await this.prisma.order.update({
       where: { id: orderId },
       data: { status: 'PAYMENT_PENDING' },
@@ -82,7 +85,9 @@ export class PaymentService {
 
           // race-condition prevention: if the order is already completed or cancelled,
           // we don't want to process it again, so we return early.
-          if (!order || order.status !== 'PAYMENT_PENDING') return null;
+          // PENDING is accepted too: a failed attempt moves the order back to PENDING,
+          // but the customer can still retry and pay the same intent.
+          if (!order || !['PENDING', 'PAYMENT_PENDING'].includes(order.status)) return null;
 
           await tx.order.update({
             where: { id: orderId },
@@ -114,6 +119,14 @@ export class PaymentService {
       if (!order || order.status !== 'PAYMENT_PENDING') return { received: true };
         const newAttempts = order.paymentAttempts + 1;
       if (newAttempts >= 3) {
+        // Cancel in Stripe first, so the customer can't pay for a cancelled order.
+        // If this throws, the order stays as is and Stripe resends the webhook.
+        await this.stripe.paymentIntents.cancel(
+          paymentIntent.id,
+          {},
+          { idempotencyKey: `cancel-${paymentIntent.id}` }
+        );
+
         await this.prisma.$transaction(async (tx) => {
         await tx.order.update({
           where: { id: orderId },
