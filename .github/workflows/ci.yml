@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - main
+  pull_request:
 
 jobs:
   build:
@@ -14,7 +15,8 @@ jobs:
         uses: actions/setup-node@v5
         with:
           node-version: 18
-      - run: npm install
+      - run: npm ci
       - run: npm run lint
       - run: npm test
       - run: npm run build
+      - run: docker build .
