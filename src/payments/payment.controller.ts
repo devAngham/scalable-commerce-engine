@@ -12,6 +12,7 @@ import { PaymentService } from "./payment.service";
 import { JwtAuthGuard } from "../common/guards/jwt-auth.guard";
 import { RolesGuard } from "../common/guards/roles.guard";
 import { Roles, Role } from "../common/decorators/roles.decorator";
+import { AuthenticatedRequest } from "../common/types/authenticated-request.type";
 
 @Controller('payment')
 export class PaymentController {
@@ -22,9 +23,10 @@ export class PaymentController {
 
   @Post()
   @UseGuards(JwtAuthGuard)
-  createPaymentIndent(@Body() body: { orderId: string }) {
+  createPaymentIndent(@Request() req: AuthenticatedRequest, @Body() body: { orderId: string }) {
     return this.paymentService.createPaymentIndent(
       body.orderId,
+      req.user.id,
     )
   }
 
