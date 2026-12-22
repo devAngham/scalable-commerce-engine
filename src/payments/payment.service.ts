@@ -1,5 +1,5 @@
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
-import { Order } from '@prisma/client';
+import { Order, Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 
 import Stripe from 'stripe';
@@ -8,6 +8,13 @@ import { NotificationsService } from '../notifications/notifications.service';
 
 // Orders with no payment activity for this long are cancelled and their stock released
 const ABANDONED_AFTER_MS = 30 * 60 * 1000;
+
+type OrderNotification = {
+  userId: string;
+  title: string;
+  message: string;
+  type: string;
+};
 
 @Injectable()
 export class PaymentService {
@@ -74,9 +81,9 @@ export class PaymentService {
   }
 
   async verifyPayment(raw: string | Buffer, signatureHeader: string) {
-    let result;
+    let event: Stripe.Event;
     try {
-      result = await this.stripe.webhooks.constructEvent(
+      event = await this.stripe.webhooks.constructEvent(
         raw,
         signatureHeader,
         this.config.get<string>('STRIPE_WEBHOOK_SECRET')!
@@ -85,87 +92,118 @@ export class PaymentService {
       throw new BadRequestException(`Webhook signature verification failed`);
     }
 
-      const paymentIntent = result.data.object as Stripe.PaymentIntent;
-      const orderId = paymentIntent.metadata?.orderId;
+    const paymentIntent = event.data.object as Stripe.PaymentIntent;
+    const orderId = paymentIntent.metadata?.orderId;
 
-      if (result.type === 'payment_intent.succeeded') {
-        const lockedOrder = await this.prisma.$transaction(async (tx) => {
-          const rows = await tx.$queryRaw<{ id: string; status: string; userId: string }[]>`
-            SELECT id, status, "userId" FROM "Order" WHERE id = ${orderId} FOR UPDATE
-          `;
-          const order = rows[0];
-
-          // race-condition prevention: if the order is already completed or cancelled,
-          // we don't want to process it again, so we return early.
-          // PENDING is accepted too: a failed attempt moves the order back to PENDING,
-          // but the customer can still retry and pay the same intent.
-          if (!order || !['PENDING', 'PAYMENT_PENDING'].includes(order.status)) return null;
-
-          await tx.order.update({
-            where: { id: orderId },
-            data: { status: 'COMPLETED', paymentIntentId: paymentIntent.id }
-          });
-
-          return order;
-        });
-
-        if (lockedOrder) {
-          // Sent outside the transaction: notification delivery is external I/O
-          // (network call to the notifications provider) that shouldn't hold the
-          // row lock or DB connection open, and a failure here must not roll back
-          // the COMPLETED status that already committed.
-          this.notificationsService.sendNotification(lockedOrder.userId, {
-            title: 'Payment Successful',
-            message: 'Your order has been paid successfully.',
-            type: 'PAYMENT_SUCCESS'
-          });
-        }
-      }
-
-      if (result.type === 'payment_intent.payment_failed') {
-
-        const order = await this.prisma.order.findUnique({
-        where: { id: orderId }
+    // The event and its effect are saved together: if anything throws, both are
+    // rolled back and Stripe sends the event again.
+    const notification = await this.prisma.$transaction(async (tx) => {
+      // stripeEventId is unique, so an event Stripe sends twice is handled only once
+      const { count } = await tx.webhookEvent.createMany({
+        data: [{
+          stripeEventId: event.id,
+          type: event.type,
+          payload: event as unknown as Prisma.InputJsonValue,
+          stripeCreatedAt: new Date(event.created * 1000),
+          status: 'PROCESSED',
+          processedAt: new Date(),
+          attempts: 1,
+          orderId,
+        }],
+        skipDuplicates: true,
       });
+      if (!count || !orderId) return null;
 
-      if (!order || order.status !== 'PAYMENT_PENDING') return { received: true };
-        const newAttempts = order.paymentAttempts + 1;
-      if (newAttempts >= 3) {
-        // Cancel in Stripe first, so the customer can't pay for a cancelled order.
-        // If this throws, the order stays as is and Stripe resends the webhook.
-        await this.stripe.paymentIntents.cancel(
-          paymentIntent.id,
-          {},
-          { idempotencyKey: `cancel-${paymentIntent.id}` }
-        );
-
-        const cancelled = await this.cancelOrderAndRestoreStock(order, newAttempts);
-        if (!cancelled) return { received: true };
-
-      this.notificationsService.sendNotification(order.userId, {
-        title: 'Order Updated',
-        message: `
-          Your order was cancelled after 3 failed payment attempts.
-          Please create a new order to try again.
-        `,
-        type: 'ORDER_UPDATE',
-      });
-
-      } else  {
-          const { count } = await this.prisma.order.updateMany({
-            where: { id: orderId, status: 'PAYMENT_PENDING' },
-            data: { status: 'PENDING', paymentAttempts: newAttempts  }
-          });
-          if (!count) return { received: true };
-
-          this.notificationsService.sendNotification(order.userId, {
-            title: 'Order Updated',
-            message: `Payment failed. You have ${3 - newAttempts} attempt(s) remaining.`,
-            type: 'ORDER_UPDATE',
-          });
-        }
+      if (event.type === 'payment_intent.succeeded') {
+        return this.handlePaymentSucceeded(tx, orderId, paymentIntent.id);
       }
+      if (event.type === 'payment_intent.payment_failed') {
+        return this.handlePaymentFailed(tx, orderId, paymentIntent.id);
+      }
+      return null;
+    }, { timeout: 15000 }); // the third failure calls Stripe inside the transaction
+
+    // Sent outside the transaction: a failed notification must not roll back the order
+    if (notification) {
+      const { userId, ...message } = notification;
+      this.notificationsService.sendNotification(userId, message);
+    }
+
     return { received: true };
+  }
+
+  private async handlePaymentSucceeded(
+    tx: Prisma.TransactionClient,
+    orderId: string,
+    paymentIntentId: string,
+  ): Promise<OrderNotification | null> {
+    const order = await this.lockUnpaidOrder(tx, orderId);
+    if (!order) return null;
+
+    await tx.order.update({
+      where: { id: orderId },
+      data: { status: 'COMPLETED', paymentIntentId },
+    });
+
+    return {
+      userId: order.userId,
+      title: 'Payment Successful',
+      message: 'Your order has been paid successfully.',
+      type: 'PAYMENT_SUCCESS',
+    };
+  }
+
+  private async handlePaymentFailed(
+    tx: Prisma.TransactionClient,
+    orderId: string,
+    paymentIntentId: string,
+  ): Promise<OrderNotification | null> {
+    const order = await this.lockUnpaidOrder(tx, orderId);
+    if (!order) return null;
+
+    const newAttempts = order.paymentAttempts + 1;
+
+    if (newAttempts >= 3) {
+      // Cancel in Stripe first, so the customer can't pay for a cancelled order.
+      // If this throws, the order stays as is and Stripe resends the webhook.
+      await this.stripe.paymentIntents.cancel(
+        paymentIntentId,
+        {},
+        { idempotencyKey: `cancel-${paymentIntentId}` }
+      );
+      await this.cancelOrderAndRestoreStock(tx, order, newAttempts);
+
+      return {
+        userId: order.userId,
+        title: 'Order Updated',
+        message: 'Your order was cancelled after 3 failed payment attempts. Please create a new order to try again.',
+        type: 'ORDER_UPDATE',
+      };
+    }
+
+    await tx.order.update({
+      where: { id: orderId },
+      data: { status: 'PENDING', paymentAttempts: newAttempts },
+    });
+
+    return {
+      userId: order.userId,
+      title: 'Order Updated',
+      message: `Payment failed. You have ${3 - newAttempts} attempt(s) remaining.`,
+      type: 'ORDER_UPDATE',
+    };
+  }
+
+  // Locks the order so two events can't change it at once. Returns null if it is
+  // already completed, cancelled or refunded.
+  // PENDING counts as unpaid too: a failed attempt moves the order back to PENDING,
+  // but the customer can still retry the same intent.
+  private async lockUnpaidOrder(tx: Prisma.TransactionClient, orderId: string): Promise<Order | null> {
+    await tx.$queryRaw`SELECT id FROM "Order" WHERE id = ${orderId} FOR UPDATE`;
+    const order = await tx.order.findUnique({ where: { id: orderId } });
+
+    if (!order || !['PENDING', 'PAYMENT_PENDING'].includes(order.status)) return null;
+    return order;
   }
 
   async cancelAbandonedOrders(): Promise<void> {
@@ -204,7 +242,9 @@ export class PaymentService {
       }
     }
 
-    const cancelled = await this.cancelOrderAndRestoreStock(order, order.paymentAttempts);
+    const cancelled = await this.prisma.$transaction((tx) =>
+      this.cancelOrderAndRestoreStock(tx, order, order.paymentAttempts)
+    );
     if (!cancelled) return;
 
     this.notificationsService.sendNotification(order.userId, {
@@ -215,27 +255,29 @@ export class PaymentService {
   }
 
   // Returns false if the order changed since it was read, so stock is never restored twice
-  private async cancelOrderAndRestoreStock(order: Order, paymentAttempts: number): Promise<boolean> {
-    return this.prisma.$transaction(async (tx) => {
-      const { count } = await tx.order.updateMany({
-        where: { id: order.id, status: order.status, updatedAt: order.updatedAt },
-        data: { status: 'CANCELLED', paymentAttempts },
-      });
-      if (!count) return false;
-
-      const orderItems = await tx.orderItem.findMany({
-        where: { orderId: order.id },
-      });
-
-      for (const item of orderItems) {
-        await tx.product.update({
-          where: { id: item.productId },
-          data: { stock: { increment: item.quantity } },
-        });
-      }
-
-      return true;
+  private async cancelOrderAndRestoreStock(
+    tx: Prisma.TransactionClient,
+    order: Order,
+    paymentAttempts: number,
+  ): Promise<boolean> {
+    const { count } = await tx.order.updateMany({
+      where: { id: order.id, status: order.status, updatedAt: order.updatedAt },
+      data: { status: 'CANCELLED', paymentAttempts },
     });
+    if (!count) return false;
+
+    const orderItems = await tx.orderItem.findMany({
+      where: { orderId: order.id },
+    });
+
+    for (const item of orderItems) {
+      await tx.product.update({
+        where: { id: item.productId },
+        data: { stock: { increment: item.quantity } },
+      });
+    }
+
+    return true;
   }
 
   async refundPayment(orderId: string) {

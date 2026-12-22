@@ -4,7 +4,16 @@ import { PaymentService } from '../src/payments/payment.service';
 describe('payment webhook', () => {
   const setup = (status: string, paymentAttempts = 0) => {
     const order = { id: 'order-1', userId: 'owner', status, paymentAttempts };
+    const savedEvents = new Set<string>();
     const prisma: any = {
+      webhookEvent: {
+        // Same as the unique index on stripeEventId with skipDuplicates
+        createMany: jest.fn(async ({ data }: any) => {
+          const isNew = !savedEvents.has(data[0].stripeEventId);
+          savedEvents.add(data[0].stripeEventId);
+          return { count: isNew ? 1 : 0 };
+        }),
+      },
       $queryRaw: jest.fn().mockResolvedValue([order]),
       $transaction: jest.fn((fn: any) => fn(prisma)),
       order: {
@@ -30,9 +39,10 @@ describe('payment webhook', () => {
       paymentIntents: { cancel },
     };
 
-    const send = (type: string) =>
+    let lastEvent = 0;
+    const send = (type: string, id = `evt_${++lastEvent}`) =>
       service.verifyPayment(
-        { type, data: { object: { id: 'pi_1', metadata: { orderId: order.id } } } } as any,
+        { id, type, created: 1767225600, data: { object: { id: 'pi_1', metadata: { orderId: order.id } } } } as any,
         'signature',
       );
 
@@ -47,6 +57,34 @@ describe('payment webhook', () => {
 
     await send('payment_intent.succeeded');
     expect(order).toMatchObject({ status: 'COMPLETED', paymentIntentId: 'pi_1' });
+  });
+
+  it('counts every failed attempt, even when the customer retries directly', async () => {
+    const { order, cancel, send } = setup('PAYMENT_PENDING');
+
+    await send('payment_intent.payment_failed');
+    await send('payment_intent.payment_failed');
+    expect(order).toMatchObject({ status: 'PENDING', paymentAttempts: 2 });
+    expect(cancel).not.toHaveBeenCalled();
+
+    await send('payment_intent.payment_failed');
+    expect(order).toMatchObject({ status: 'CANCELLED', paymentAttempts: 3 });
+  });
+
+  it('counts an event only once when Stripe sends it twice', async () => {
+    const { order, send } = setup('PAYMENT_PENDING');
+
+    await send('payment_intent.payment_failed', 'evt_same');
+    await send('payment_intent.payment_failed', 'evt_same');
+    expect(order.paymentAttempts).toBe(1);
+  });
+
+  it('ignores a late failure event after the order is paid', async () => {
+    const { order, send } = setup('PAYMENT_PENDING');
+
+    await send('payment_intent.succeeded');
+    await send('payment_intent.payment_failed');
+    expect(order).toMatchObject({ status: 'COMPLETED', paymentAttempts: 0 });
   });
 
   it.each(['COMPLETED', 'CANCELLED', 'REFUNDED'])('ignores a success event for a %s order', async (status) => {

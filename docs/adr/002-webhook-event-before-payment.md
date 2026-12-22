@@ -107,6 +107,15 @@ query self-terminating and makes "show me abandoned events" a first-class
 condition rather than something reconstructed from `attempts >= N` with the
 cap duplicated across every ad-hoc query.
 
+## Implementation status (2026-12-22)
+
+The handler currently ships a simpler version: the event and its effect are
+saved in one transaction, as `PROCESSED`. If processing fails, both are rolled
+back and the endpoint returns non-2xx, so Stripe resends the event. Because the
+event row is rolled back too, the retry is not blocked by the unique
+constraint. The savepoint, the 2xx on failure, the sweep job and
+dead-lettering are not implemented yet.
+
 ## Payment corrections from the same review
 
 - `currency` is `VARCHAR(3)`, not an enum. ISO 4217 is a large, occasionally
