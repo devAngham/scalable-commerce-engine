@@ -24,7 +24,10 @@ describe('POST /payment', () => {
     const { createIntent, pay } = setup(order);
 
     await expect(pay('owner')).resolves.toEqual({ clientSecret: 'secret' });
-    expect(createIntent).toHaveBeenCalledWith(expect.objectContaining({ amount: 1999 }));
+    expect(createIntent).toHaveBeenCalledWith(
+      expect.objectContaining({ amount: 1999 }),
+      { idempotencyKey: 'payment-order-1' },
+    );
   });
 
   it("rejects paying for someone else's order", async () => {
