@@ -19,11 +19,12 @@ export class PaymentService {
     this.stripe = new Stripe(this.config.get<string>('STRIPE_SECRET_KEY')!)
   }
 
-  async createPaymentIndent(orderId: string) {
+  async createPaymentIndent(orderId: string, userId: string) {
     const existOrder = await this.prisma.order.findUnique(
       { where: { id: orderId }},
     );
-    if (!existOrder) {
+    // Same 404 for a missing order and someone else's order, so order ids are not leaked
+    if (!existOrder || existOrder.userId !== userId) {
       throw new NotFoundException('Order not exist');
     }
 
