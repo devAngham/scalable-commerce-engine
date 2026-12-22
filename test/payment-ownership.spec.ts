@@ -1,5 +1,5 @@
 import 'reflect-metadata';
-import { NotFoundException } from '@nestjs/common';
+import { BadRequestException, NotFoundException } from '@nestjs/common';
 import { PaymentController } from '../src/payments/payment.controller';
 import { PaymentService } from '../src/payments/payment.service';
 
@@ -8,10 +8,10 @@ describe('POST /payment', () => {
 
   const setup = (foundOrder: typeof order | null) => {
     const prisma = {
-      order: { findUnique: jest.fn().mockResolvedValue(foundOrder), update: jest.fn() },
+      order: { findUnique: jest.fn().mockResolvedValue(foundOrder), updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
     };
     const service = new PaymentService(prisma as any, { get: () => 'sk_test_fake' } as any, {} as any);
-    const createIntent = jest.fn().mockResolvedValue({ client_secret: 'secret' });
+    const createIntent = jest.fn().mockResolvedValue({ id: 'pi_1', client_secret: 'secret' });
     (service as any).stripe = { paymentIntents: { create: createIntent } };
 
     const pay = (userId: string) =>
@@ -35,12 +35,20 @@ describe('POST /payment', () => {
 
     await expect(pay('someone-else')).rejects.toThrow(NotFoundException);
     expect(createIntent).not.toHaveBeenCalled();
-    expect(prisma.order.update).not.toHaveBeenCalled();
+    expect(prisma.order.updateMany).not.toHaveBeenCalled();
   });
 
   it('rejects an order that does not exist', async () => {
     const { pay } = setup(null);
 
     await expect(pay('owner')).rejects.toThrow(NotFoundException);
+  });
+
+  it.each(['REFUNDED', 'COMPLETED', 'CANCELLED', 'PROCESSING'])('rejects a %s order', async (status) => {
+    const { prisma, createIntent, pay } = setup({ ...order, status });
+
+    await expect(pay('owner')).rejects.toThrow(BadRequestException);
+    expect(createIntent).not.toHaveBeenCalled();
+    expect(prisma.order.updateMany).not.toHaveBeenCalled();
   });
 });

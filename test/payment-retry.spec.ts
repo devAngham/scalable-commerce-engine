@@ -10,6 +10,11 @@ describe('payment webhook', () => {
       order: {
         findUnique: jest.fn().mockResolvedValue(order),
         update: jest.fn(({ data }: any) => Object.assign(order, data)),
+        updateMany: jest.fn(async ({ where, data }: any) => {
+          if (where.status !== order.status) return { count: 0 };
+          Object.assign(order, data);
+          return { count: 1 };
+        }),
       },
       orderItem: { findMany: jest.fn().mockResolvedValue([{ productId: 'product-1', quantity: 2 }]) },
       product: { update: jest.fn() },
