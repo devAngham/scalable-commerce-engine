@@ -174,6 +174,10 @@ export class AuthService {
     const userId = payload.sub;
 
     const stored = await this.redis.getX(`refresh:${userId}:${sessionId}`);
+  // A valid token that was already replaced: it may be stolen, so end the session for everyone
+  if (stored && stored !== refreshToken) {
+    await this.removeSession(userId, sessionId);
+  }
   if (!stored || stored !== refreshToken) {
     throw new UnauthorizedException('Refresh token is invalid or expired');
   }
@@ -195,9 +199,7 @@ export class AuthService {
 
   async logout(_refreshToken: string, sessionId: string): Promise<{ message: string; }> {
     const payload = this.verifyRefreshToken(_refreshToken);
-    // await this.redis.delX(`refresh:${payload.sub}`);
-    await this.redis.delX(`refresh:${payload.sub}:${sessionId}`);
-    await this.prisma.session.delete({ where: { id: sessionId } });
+    await this.removeSession(payload.sub, sessionId);
     return { message: 'Logged out successfully' };
   }
 
@@ -215,6 +217,16 @@ export class AuthService {
     });
 
     return { message: 'Logged out from all devices successfully' };
+  }
+
+  // Removes the session only if it belongs to the user, and does nothing if it is already gone
+  private async removeSession(userId: string, sessionId: string): Promise<void> {
+    await this.redis.delX(`refresh:${userId}:${sessionId}`);
+
+    const { count } = await this.prisma.session.deleteMany({
+      where: { id: sessionId, userId },
+    });
+    if (count) await this.redis.delX(`session:${sessionId}`);
   }
 
   private async createAccessToken(userId: string, email: string):  Promise<string> {
