@@ -17,11 +17,14 @@ export class ProductsService {
   ) {}
 
   async createProduct( dto: CreateProductDto, sellerId: string ): Promise<{ product: Product }> {
-    const existingProduct = await this.prisma.product.findUnique({
-      where: { sku: dto.sku },
-    });
-    if (existingProduct) {
-      throw new ConflictException(`Product with SKU ${dto.sku} already exists`);
+    // sku is optional, and Prisma can't search by a missing value
+    if (dto.sku != null) {
+      const existingProduct = await this.prisma.product.findUnique({
+        where: { sku: dto.sku },
+      });
+      if (existingProduct) {
+        throw new ConflictException(`Product with SKU ${dto.sku} already exists`);
+      }
     }
     const product = await this.prisma.product.create({
       data: { ...dto, sellerId }
