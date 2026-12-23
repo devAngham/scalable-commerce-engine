@@ -303,10 +303,14 @@ export class PaymentService {
 
     // Restore stock for each item — the refunded order's products return to inventory
     await this.prisma.$transaction(async (tx) => {
-      await tx.order.update({
-        where: { id: orderId },
+      // Only if still COMPLETED: a second request at the same time must not restore stock again
+      const { count } = await tx.order.updateMany({
+        where: { id: orderId, status: 'COMPLETED' },
         data: { status: 'REFUNDED' },
       });
+      if (!count) {
+        throw new BadRequestException('Order already refunded');
+      }
 
       const orderItems = await tx.orderItem.findMany({
         where: { orderId },
