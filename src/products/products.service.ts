@@ -1,10 +1,11 @@
-import { ConflictException, Injectable, NotFoundException } from "@nestjs/common";
+import { ConflictException, ForbiddenException, Injectable, NotFoundException } from "@nestjs/common";
 import { Product } from "@prisma/client";
 import { CreateProductDto } from "./dto/create-product.dto";
 import { PrismaService } from "../prisma/prisma.service";
 import { UpdateProductDto } from "./dto/update-product.dto";
 import { RedisService } from "../redis/redis.service";
 import { SearchService } from "../search/search.service";
+import { Role } from "../common/decorators/roles.decorator";
 
 @Injectable()
 export class ProductsService {
@@ -15,7 +16,7 @@ export class ProductsService {
     private searchService: SearchService
   ) {}
 
-  async createProduct( dto: CreateProductDto ): Promise<{ product: Product }> {
+  async createProduct( dto: CreateProductDto, sellerId: string ): Promise<{ product: Product }> {
     const existingProduct = await this.prisma.product.findUnique({
       where: { sku: dto.sku },
     });
@@ -23,7 +24,7 @@ export class ProductsService {
       throw new ConflictException(`Product with SKU ${dto.sku} already exists`);
     }
     const product = await this.prisma.product.create({
-      data: dto
+      data: { ...dto, sellerId }
     });
     await this.redisService.deletePattern(`products:all`);
     await this.searchService.indexProduct(product);
@@ -59,13 +60,20 @@ export class ProductsService {
     return { product };
   }
 
-  async updateProduct(id: string, dto: UpdateProductDto): Promise<{ product: Product }> {
+  async updateProduct(
+    id: string,
+    dto: UpdateProductDto,
+    user: { id: string; role: string },
+  ): Promise<{ product: Product }> {
     const existingProduct = await this.prisma.product.findUnique({
       where: { id },
     });
 
     if (!existingProduct) {
       throw new NotFoundException(`Product with id ${id} not found`); 
+    }
+    if (user.role !== Role.ADMIN && existingProduct.sellerId !== user.id) {
+      throw new ForbiddenException('You can only edit your own products');
     }
     const updatedProduct = await this.prisma.product.update({
       where: { id },
