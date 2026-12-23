@@ -1,6 +1,10 @@
 import {
   Controller,
+  DefaultValuePipe,
+  Get,
+  ParseIntPipe,
   Post,
+  Query,
   Request,
   UseGuards,
   Patch,
@@ -24,6 +28,21 @@ export class OrdersController {
   @UseGuards(JwtAuthGuard)
   checkout(@Request() req: AuthenticatedRequest) {
     return this.ordersService.checkout(req.user.id);
+  }
+
+  @Get()
+  @UseGuards(JwtAuthGuard)
+  getMyOrders(
+    @Request() req: AuthenticatedRequest,
+    @Query('page', new DefaultValuePipe(1), ParseIntPipe) page: number,
+  ) {
+    return this.ordersService.getMyOrders(req.user.id, page);
+  }
+
+  @Get(':id')
+  @UseGuards(JwtAuthGuard)
+  getMyOrder(@Request() req: AuthenticatedRequest, @Param('id') id: string) {
+    return this.ordersService.getMyOrder(req.user.id, id);
   }
 
   @Patch(':id/status')
