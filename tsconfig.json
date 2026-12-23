@@ -19,8 +19,7 @@
     "esModuleInterop": true,
     "paths": {
       "*": ["node_modules/*"]
-    },
-    "types": ["jest", "node"]
+    }
   },
   "include": ["src/**/*"],
   "exclude": ["node_modules", "dist"]

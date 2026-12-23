@@ -1,9 +1,5 @@
-import { Test, TestingModule } from '@nestjs/testing';
-import { OrdersService } from './orders.service';
-
-import { PrismaService } from '../prisma/prisma.service';
-import { RedisService } from '../redis/redis.service';
-import { EventsGateway } from '../events/events.gateway';
+import 'reflect-metadata';
+import { OrdersService } from '../src/orders/orders.service';
 
 describe('OrdersService', () => {
   let ordersService: OrdersService;
@@ -11,7 +7,7 @@ describe('OrdersService', () => {
   let redisServiceMock: any;
   let eventsGatewayMock: any;
   
-  beforeEach(async () => {
+  beforeEach(() => {
     prismaServiceMock = {
       cartItem: {
         findMany: jest.fn(),
@@ -37,18 +33,8 @@ describe('OrdersService', () => {
       },
     };
 
-    const module: TestingModule = await Test.createTestingModule({
-      providers: [
-        OrdersService,
-        { provide: PrismaService, useValue: prismaServiceMock },
-        { provide: RedisService, useValue: redisServiceMock },
-        { provide: EventsGateway, useValue: eventsGatewayMock },
-      ],
-    }).compile();
-
-    ordersService = module.get<OrdersService>(OrdersService);
-  }
-  );
+    ordersService = new OrdersService(prismaServiceMock, redisServiceMock, eventsGatewayMock);
+  });
 
   it('should throw NotFoundException if cart is empty',  async() => {
 
