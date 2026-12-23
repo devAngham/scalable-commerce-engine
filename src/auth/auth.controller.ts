@@ -69,7 +69,7 @@ export class AuthController {
 
   @Post('logout')
   @UseGuards(JwtAuthGuard)
-  logout(@Body() body: { sessionId: string, refreshToken: string }) {
+  logout(@Body() body: TokenDto) {
     return this.authService.logout(body.refreshToken, body.sessionId);
   }
 
