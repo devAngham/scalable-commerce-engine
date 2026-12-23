@@ -5,6 +5,8 @@ import { PrismaService } from "../prisma/prisma.service";
 import { RedisService } from "../redis/redis.service";
 import { EventsGateway } from "../events/events.gateway";
 
+const ORDERS_PER_PAGE = 20;
+
 @Injectable()
 export class OrdersService {
 
@@ -89,6 +91,43 @@ export class OrdersService {
 
   return { order };
 
+  }
+
+  async getMyOrders(userId: string, page: number) {
+    const orders = await this.prisma.order.findMany({
+      where: { userId },
+      orderBy: { createdAt: 'desc' },
+      skip: (Math.max(page, 1) - 1) * ORDERS_PER_PAGE,
+      take: ORDERS_PER_PAGE,
+      select: { id: true, status: true, totalCents: true, createdAt: true },
+    });
+
+    return { orders };
+  }
+
+  async getMyOrder(userId: string, orderId: string) {
+    // Filtering by userId gives the same 404 for a missing order and someone else's order
+    const order = await this.prisma.order.findFirst({
+      where: { id: orderId, userId },
+      select: {
+        id: true,
+        status: true,
+        totalCents: true,
+        createdAt: true,
+        items: {
+          select: {
+            quantity: true,
+            priceCents: true, // price at purchase time, not the current product price
+            product: { select: { id: true, name: true } },
+          },
+        },
+      },
+    });
+    if (!order) {
+      throw new NotFoundException('Order not found');
+    }
+
+    return { order };
   }
 
   async updateOrderStatus(
