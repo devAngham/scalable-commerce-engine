@@ -6,6 +6,7 @@ import {
 	Delete,
 	Patch,
 	Param,
+	Request,
 	UseGuards
 } from "@nestjs/common";
 
@@ -15,6 +16,7 @@ import { RolesGuard } from "../common/guards/roles.guard";
 import { JwtAuthGuard } from "../common/guards/jwt-auth.guard";
 import { Roles, Role } from "../common/decorators/roles.decorator";
 import { UpdateProductDto } from "./dto/update-product.dto";
+import { AuthenticatedRequest } from "../common/types/authenticated-request.type";
 
 @Controller('products')
 export class ProductsController {
@@ -26,8 +28,8 @@ export class ProductsController {
 @UseGuards(JwtAuthGuard, RolesGuard)
 @Roles(Role.ADMIN, Role.SELLER)
 @Post()
-create(@Body() createProductDto: CreateProductDto) {
-	return this.productsService.createProduct(createProductDto);
+create(@Request() req: AuthenticatedRequest, @Body() createProductDto: CreateProductDto) {
+	return this.productsService.createProduct(createProductDto, req.user.id);
 }
 
 @Get()
@@ -43,8 +45,12 @@ findOne(@Param('id') id: string) {
 @Patch(':id')
 @UseGuards(JwtAuthGuard, RolesGuard)
 @Roles(Role.ADMIN, Role.SELLER)
-update(@Param('id') id: string, @Body() updateProductDto: UpdateProductDto) {
-	return this.productsService.updateProduct(id, updateProductDto);
+update(
+	@Request() req: AuthenticatedRequest,
+	@Param('id') id: string,
+	@Body() updateProductDto: UpdateProductDto,
+) {
+	return this.productsService.updateProduct(id, updateProductDto, req.user);
 }
 
 @Delete(':id')

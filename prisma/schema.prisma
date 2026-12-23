@@ -46,6 +46,7 @@ model User {
   orders     Order[]
   cartItems  CartItem[]
   reviews    Review[]
+  products   Product[]
   createdAt  DateTime    @default(now())
   updatedAt  DateTime    @updatedAt
 }
@@ -82,6 +83,9 @@ model Product {
   isActive    Boolean     @default(true)
   category    Category    @relation(fields: [categoryId], references: [id])
   categoryId  String
+  // Null for products created before ownership existed: only admins can edit them
+  seller      User?       @relation(fields: [sellerId], references: [id])
+  sellerId    String?
   orderItems  OrderItem[]
   cartItems   CartItem[]
   reviews     Review[]
@@ -89,6 +93,7 @@ model Product {
   updatedAt   DateTime    @updatedAt
   @@index([isActive])
   @@index([categoryId])
+  @@index([sellerId])
 }
 
 model Order {
