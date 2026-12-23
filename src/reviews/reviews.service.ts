@@ -1,8 +1,11 @@
-import { ForbiddenException, Injectable } from '@nestjs/common';
+import { ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
 import { Review } from '@prisma/client';
 
+import { Role } from '../common/decorators/roles.decorator';
 import { PrismaService } from '../prisma/prisma.service';
 import { CreateReviewDto } from './dto/create-review.dto';
+
+const REVIEWS_PER_PAGE = 20;
 
 @Injectable()
 export class ReviewsService {
@@ -25,5 +28,39 @@ export class ReviewsService {
     });
 
     return { review };
+  }
+
+  async getProductReviews(productId: string, page: number) {
+    const reviews = await this.prisma.review.findMany({
+      where: { productId },
+      orderBy: { createdAt: 'desc' },
+      skip: (Math.max(page, 1) - 1) * REVIEWS_PER_PAGE,
+      take: REVIEWS_PER_PAGE,
+      select: {
+        id: true,
+        rating: true,
+        comment: true,
+        createdAt: true,
+        user: { select: { firstName: true } }, // public route: no email or user id
+      },
+    });
+    const stats = await this.prisma.review.aggregate({
+      where: { productId },
+      _avg: { rating: true },
+      _count: true,
+    });
+
+    return { reviews, averageRating: stats._avg.rating, count: stats._count };
+  }
+
+  async deleteReview(id: string, user: { id: string; role: string }): Promise<{ message: string }> {
+    const { count } = await this.prisma.review.deleteMany({
+      where: user.role === Role.ADMIN ? { id } : { id, userId: user.id },
+    });
+    if (!count) {
+      throw new NotFoundException('Review not found');
+    }
+
+    return { message: 'Review deleted successfully' };
   }
 }
